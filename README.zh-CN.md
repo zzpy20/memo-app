@@ -17,8 +17,9 @@
 | ORM | [Drizzle ORM](https://orm.drizzle.team) 用于 D1 的增删改查；仅在 Drizzle 无法处理的地方使用原生 SQL（FTS5 虚拟表、`settings` 的 upsert） |
 | 数据库 | Cloudflare D1（SQLite + FTS5） |
 | 文件存储 | Cloudflare R2 |
+| MCP 服务 | `@modelcontextprotocol/sdk`（无状态 Streamable HTTP），路径 `/mcp`，由 `@cloudflare/workers-oauth-provider` 提供 OAuth 2.1 保护；授权与 token 存放在 Workers KV（`OAUTH_KV`） |
 
-前端直接与 Worker API（`https://memo-worker.ausz.workers.dev`）通信，每个请求都通过 `?t=` 查询参数携带的 token 鉴权。Worker 与前端是**独立部署**的两个部分 —— 详见[部署](#部署)。
+前端直接与 Worker API（`https://memo-worker.ausz.workers.dev`）通信，每个请求都通过 `?t=` 查询参数携带的 token 鉴权。MCP 接口是例外：它只接受 OAuth bearer token（见 [Claude 的 MCP 连接器](#claude-的-mcp-连接器)）。Worker 与前端是**独立部署**的两个部分 —— 详见[部署](#部署)。
 
 ---
 
@@ -85,6 +86,24 @@
 - `POST /quick-capture` —— JSON 请求体，`type: "text"` 会创建一条新剪藏，`type: "image"|"file"` 会上传一个 base64 编码的文件
 - `POST /quick-capture-file` —— 原始二进制请求体上传（无需 base64 编码开销），用于 iOS 分享面板
 
+### Claude 的 MCP 连接器
+Worker 同时也是一个远程 [MCP](https://modelcontextprotocol.io) 服务器，让 Claude 可以搜索你的备忘录，并向备忘录中添加文本。
+
+- **接口地址**：`https://memo-worker.ausz.workers.dev/mcp`（Streamable HTTP，无状态）
+- **工具（tools）**：
+  - `search_memos` —— 全文搜索（与 `GET /search` 使用同一个 FTS5 索引）。输入：`query`，可选 `limit`（默认 10，最多 25）。每条结果返回 `memo_id`、`title`、`tags`、`updated_at` 和一段简短摘要（不超过 200 字符）。
+  - `add_to_memo` —— 向已有备忘录追加一条纯文本剪藏（与 `POST /quick-capture` 的 `type: "text"` 走同一段代码）。输入：`memo_id`（如 `20260101-ABC1234`）、`text`（不超过 20,000 字符）。返回 `ok`、`memo_id` 和剪藏标题。与 quick-capture 不同，它还会更新 `updated_at` 并重建该备忘录的搜索文本，所以新内容可以立即被搜到。`memo_id` 不存在或已在回收站时，会返回工具错误（tool error）。
+- **鉴权：仅支持 OAuth。** `/mcp` 不接受 `?t=`。Claude 会先自行注册（Dynamic Client Registration 或 Client ID Metadata Document），然后打开 `/authorize` 登录页。该页面会显示是哪个应用在请求访问、访问权限将发送到哪里，并要求输入你的 `MEMO_AUTH_TOKEN`。点击 **Allow** 即完成授权。
+  - Access token 有效期 1 小时，refresh token 有效期 30 天。
+  - 同一 IP 连续输错 5 次 token，该 IP 的登录会被锁定 15 分钟。
+  - 更换 `MEMO_AUTH_TOKEN` 会让所有 OAuth 客户端失效，需要用新 token 重新登录。
+
+**在 Claude 中添加**（claude.ai 或桌面应用）：
+1. 在 Claude 的设置中找到 **Connectors**（或 **Plugins**，取决于所用的应用），然后选择底部的 **Add custom connector**。
+2. 填写名称（如 *Memo*），URL 填 `https://memo-worker.ausz.workers.dev/mcp`。OAuth client ID / secret 等字段留空。
+3. 点击 **Connect**，会打开 Worker 的登录页：粘贴你的 `MEMO_AUTH_TOKEN`，点击 **Allow**。
+4. 在对话中启用该连接器，然后直接提问，例如 *"搜索我的备忘录里关于报税收据的内容"* 或 *"把这段加到备忘录 20260101-ABC1234"*。
+
 ---
 
 ## 数据模型
@@ -129,6 +148,10 @@
 | `_snippets` | 剪藏的 JSON 数组：`[{id, title, content, created_at}]` |
 | `_trash/filename` | 已软删除的文件 |
 
+### KV —— `OAUTH_KV`
+
+由 `@cloudflare/workers-oauth-provider` 管理：已注册的 OAuth 客户端、授权（grant）以及 access / refresh token（均以哈希形式存储；grant 的 props 经过加密）。Worker 还会在这里存放登录锁定用的 `authfail:{ip}` 计数（TTL 15 分钟）。
+
 ---
 
 ## 部署
@@ -157,7 +180,9 @@
 sh deploy.sh
 ```
 
-该脚本会用 esbuild 打包 `worker.ts`，将打包产物连同 `wrangler.toml` 一起复制到一个临时目录，再从该临时目录执行 `wrangler deploy`。
+该脚本会用 esbuild 打包 `worker.ts`（带 `--external:cloudflare:*` 参数，因为 OAuth provider 会 import `cloudflare:workers`，这个模块由 Workers 运行时提供），将打包产物连同 `wrangler.toml` 一起复制到一个临时目录，再从该临时目录执行 `wrangler deploy`。它部署的是你工作目录中的当前内容，与当前所在分支无关 —— 请从 `main` 部署，确保生产环境与 `main` 一致。
+
+`wrangler.toml` 中包含 D1、R2、KV 绑定以及 `global_fetch_strictly_public` 兼容性标志（OAuth Client ID Metadata Document 查询需要它），不包含任何 secret。
 
 > **切勿直接在仓库根目录运行 `wrangler deploy`。** `wrangler.jsonc`（由 `@sveltejs/adapter-cloudflare` 为 Pages 构建自动生成）没有配置 D1/R2 绑定 —— 如果 wrangler 读取到的是这个文件而不是 `wrangler.toml`，就会部署出一个无法访问数据库的、损坏的 worker。`deploy.sh` 存在的意义正是为了避免这个问题。
 
@@ -172,6 +197,29 @@ wrangler d1 execute memo-db --file=schema.sql
 该脚本会一次性创建两张表（`memos`、`settings`）以及 FTS5 索引和触发器。
 
 部署了包含数据库结构变更的 worker 后，请在首页点击 **⟳ 重建索引**，重建 FTS5 搜索索引。
+
+### OAuth KV 命名空间
+
+MCP 连接器的 OAuth 存储需要一个绑定为 `OAUTH_KV` 的 KV namespace。只需创建一次：
+
+```sh
+wrangler kv namespace create OAUTH_KV -c wrangler.toml
+```
+
+然后把输出的 `id` 填入 `wrangler.toml` 的 `[[kv_namespaces]]` 配置块中（该 id 不是 secret）。
+
+### Secrets
+
+以下变量需设置为 Worker secrets（**Workers & Pages → memo-worker → Settings → Variables and Secrets**，或 `wrangler secret put <NAME> -c wrangler.toml`）。它们的值绝不能放进仓库。
+
+| Secret | 用途 |
+|---|---|
+| `MEMO_AUTH_TOKEN` | Web 应用和快捷指令使用的 `?t=` token，也是在 MCP 登录页输入的 token |
+| `RESEND_API_KEY` | 通过 Resend 发送"将笔记发送给自己"邮件 |
+| `RESEND_FROM` | 这些邮件的发件地址 |
+| `OWNER_EMAIL` | 这些邮件的收件地址 |
+
+本地开发时，在 `.dev.vars`（已 gitignore）中写入 `MEMO_AUTH_TOKEN=…`，然后用 `npx wrangler dev -c wrangler.toml worker.ts` 启动 Worker。请明确传入 `-c wrangler.toml`，避免 wrangler 读取 `wrangler.jsonc`。
 
 ---
 
@@ -189,17 +237,23 @@ npm run test:e2e   # 前端 —— 使用 Playwright，驱动真实的 Chromium 
 
 两者都只是冒烟级别的覆盖（鉴权、核心增删改查、两个编辑器的自动保存行为），并非详尽覆盖 —— 文件上传 / 灯箱 / 分享页 / 邮件 / 日历 / iOS 快速捕获目前尚无测试覆盖。
 
+Worker 测试套件还覆盖了 MCP 工具和完整的 OAuth 流程（客户端注册、带 PKCE 的授权确认、登录锁定、token 更换）。
+
+如需手动测试 MCP 服务器：在本地运行 Worker，然后用 [MCP Inspector](https://github.com/modelcontextprotocol/inspector)（`npx @modelcontextprotocol/inspector`）连接 `http://localhost:8787/mcp`，transport 选 **Streamable HTTP**。登录这一步请使用 Chrome 或 Firefox：Safari 不会在纯 `http://localhost` 上保存带 `Secure` 属性的授权 cookie，因此会报 "not started in this browser" 并登录失败（在已部署的 `https` Worker 上，Safari 可以正常使用）。
+
 ---
 
 ## 鉴权
 
-一个共享密码保护除 `/share/*` 之外的所有路由。在 Cloudflare 控制台中将其设置为 Worker secret：
+一个共享密码保护除 `/share/*` 以及 OAuth / MCP 相关路由（`/mcp`、`/authorize`、`/oauth/*`、`/.well-known/*`）之外的所有路由。在 Cloudflare 控制台中将其设置为 Worker secret：
 
 **Workers & Pages → memo-worker → Settings → Variables and Secrets → `MEMO_AUTH_TOKEN`**
 
 该 token 会以 `?t={token}` 的形式附加在每一次 API 请求上，并保存在前端的 `localStorage` 中。任何接口返回 `401` 都会清除已保存的 token 并重新提示输入。
 
 邮件相关配置（`OWNER_EMAIL`、`RESEND_API_KEY`、`RESEND_FROM`）也是以同样的方式配置的 —— 作为 Worker secrets，而非通过任何设置界面。目前没有专门的设置页面；`settings` 这张 D1 表目前仅被用于存储两个 Google 日历 ID。
+
+MCP 接口使用 OAuth 而非 `?t=`：`/mcp` 需要一个 bearer token，该 token 在你于 `/authorize` 页面用同一个 `MEMO_AUTH_TOKEN` 登录后签发。`/authorize` 不经过 `?t=` 检查，因为它自己会校验 token。详见 [Claude 的 MCP 连接器](#claude-的-mcp-连接器)。
 
 ---
 
@@ -212,6 +266,7 @@ npm run test:e2e   # 前端 —— 使用 Playwright，驱动真实的 Chromium 
 | Pages 项目 | `memo-frontend` | — |
 | D1 数据库 | `memo-db` | `2554e206-c3d9-45a9-a5b6-96e06e428e1d` |
 | R2 存储桶 | `memo-files` | — |
+| KV 命名空间 | `OAUTH_KV` | `5c5ead175469439b8b842a4e89e9b63d` |
 
 ---
 
