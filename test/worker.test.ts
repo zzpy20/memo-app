@@ -186,3 +186,95 @@ describe('quick-capture html clips', () => {
     expect(res.status).toBe(400)
   })
 })
+
+describe('search refactor keeps GET /search unchanged', () => {
+  it('returns the same fields as before (no snippet column)', async () => {
+    const created = await SELF.fetch(auth('https://x/memos'), { method: 'POST' })
+    const { id } = await created.json<{ id: string }>()
+    await SELF.fetch(auth(`https://x/memos/${id}`), {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Zebrafish breeding log', tags: ['Fish'] }),
+    })
+    const rows = await (await SELF.fetch(auth('https://x/search?q=zebrafish'))).json<any[]>()
+    expect(rows.length).toBe(1)
+    expect(Object.keys(rows[0]).sort()).toEqual(
+      ['cover_file', 'created_at', 'description', 'id', 'memo_id', 'pinned', 'tags', 'title', 'uid', 'updated_at'])
+    expect(await (await SELF.fetch(auth('https://x/search?q='))).json()).toEqual([])
+  })
+})
+
+describe('MCP /mcp', () => {
+  let rpcId = 0
+  async function rpc(method: string, params: unknown, path = auth('https://x/mcp')) {
+    return SELF.fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method, params }),
+    })
+  }
+  async function callTool(name: string, args: unknown) {
+    const res = await rpc('tools/call', { name, arguments: args })
+    expect(res.status).toBe(200)
+    const { result } = await res.json<any>()
+    return result as { content: { type: string; text: string }[]; isError?: boolean }
+  }
+
+  it('is behind the auth token', async () => {
+    const res = await rpc('tools/list', {}, 'https://x/mcp')
+    expect(res.status).toBe(401)
+  })
+
+  it('initializes and lists exactly the two tools', async () => {
+    const init = await rpc('initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' },
+    })
+    expect(init.status).toBe(200)
+    expect((await init.json<any>()).result.serverInfo.name).toBe('memo-app')
+
+    const list = await (await rpc('tools/list', {})).json<any>()
+    expect(list.result.tools.map((t: any) => t.name).sort()).toEqual(['add_to_memo', 'search_memos'])
+  })
+
+  it('add_to_memo adds a clip, bumps updated_at and makes it searchable', async () => {
+    const created = await SELF.fetch(auth('https://x/memos'), { method: 'POST' })
+    const { id, memo_id } = await created.json<{ id: string; memo_id: string }>()
+    const before = (await (await SELF.fetch(auth(`https://x/memos/${id}`))).json<any>()).updated_at
+    await new Promise(r => setTimeout(r, 5))
+
+    const added = await callTool('add_to_memo', { memo_id, text: '\n  Platypus notes <b>\nsecond line' })
+    expect(added.isError).toBeFalsy()
+    expect(JSON.parse(added.content[0].text)).toEqual({ ok: true, memo_id, title: 'Platypus notes <b>' })
+
+    const snippets = await (await SELF.fetch(auth(`https://x/memos/${id}/snippets`))).json<any[]>()
+    expect(snippets[0].title).toBe('Platypus notes <b>')
+    expect(snippets[0].content).toBe('<p>Platypus notes &lt;b&gt;</p><p>second line</p>')
+
+    const after = (await (await SELF.fetch(auth(`https://x/memos/${id}`))).json<any>()).updated_at
+    expect(after > before).toBe(true)
+
+    const found = await callTool('search_memos', { query: 'platypus' })
+    const hits = JSON.parse(found.content[0].text)
+    expect(hits).toHaveLength(1)
+    expect(hits[0]).toMatchObject({ memo_id, tags: [] })
+    expect(Object.keys(hits[0]).sort()).toEqual(['memo_id', 'snippet', 'tags', 'title', 'updated_at'])
+    expect(hits[0].snippet.toLowerCase()).toContain('platypus')
+    expect(hits[0].snippet.length).toBeLessThanOrEqual(200)
+  })
+
+  it('add_to_memo returns a tool error for an unknown memo_id', async () => {
+    const r = await callTool('add_to_memo', { memo_id: '19990101-NOPE000', text: 'hello' })
+    expect(r.isError).toBe(true)
+    expect(r.content[0].text).toContain('No memo found')
+  })
+
+  it('rejects out-of-range input as a tool error', async () => {
+    expect((await callTool('search_memos', { query: 'x', limit: 26 })).isError).toBe(true)
+    expect((await callTool('add_to_memo', { memo_id: 'a', text: 'x'.repeat(20001) })).isError).toBe(true)
+  })
+
+  it('search_memos with no hits says so', async () => {
+    const r = await callTool('search_memos', { query: 'qqqnothingmatchesqqq' })
+    expect(r.isError).toBeFalsy()
+    expect(r.content[0].text).toContain('No memos matched')
+  })
+})

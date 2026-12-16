@@ -4,6 +4,10 @@ import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { drizzle } from 'drizzle-orm/d1'
 import { and, asc, desc, eq, isNotNull, isNull, like, ne, or, sql } from 'drizzle-orm'
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
+import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/cfworker'
+import { z } from 'zod'
 import { memos, settings } from './src/db/schema'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -426,20 +430,33 @@ app.get('/storage', async (c) => {
 
 // ── Search ────────────────────────────────────────────────────────────────────
 
-// FTS5 requires raw SQL — Drizzle does not support virtual tables
-app.get('/search', async (c) => {
-  const q = (c.req.query('q') || '').trim()
-  if (!q) return c.json([])
+// Shared by GET /search and the MCP search_memos tool.
+// FTS5 requires raw SQL — Drizzle does not support virtual tables.
+// withSnippet adds a `snippet` column (FTS5 snippet() from the best-matching column);
+// GET /search leaves it off so its response shape is unchanged.
+async function searchMemos(
+  env: Bindings,
+  q: string,
+  opts: { limit?: number; withSnippet?: boolean } = {},
+): Promise<Record<string, unknown>[]> {
+  const query = (q || '').trim()
+  if (!query) return []
+  const limit = Math.max(1, Math.min(50, Math.floor(opts.limit ?? 50)))
+  const snippetCol = opts.withSnippet ? `,snippet(memos_fts,-1,'','','…',32) AS snippet` : ''
   try {
-    const { results } = await c.env.MEMO_D1.prepare(
-      `SELECT m.id,m.memo_id,m.uid,m.title,m.description,m.cover_file,m.tags,m.pinned,m.created_at,m.updated_at
+    const { results } = await env.MEMO_D1.prepare(
+      `SELECT m.id,m.memo_id,m.uid,m.title,m.description,m.cover_file,m.tags,m.pinned,m.created_at,m.updated_at${snippetCol}
        FROM memos_fts JOIN memos m ON memos_fts.id=m.id
-       WHERE memos_fts MATCH ? AND (m.deleted_at IS NULL OR m.deleted_at='') ORDER BY rank LIMIT 50`
-    ).bind(sanitizeFTS(q)).all()
-    return c.json(results || [])
+       WHERE memos_fts MATCH ? AND (m.deleted_at IS NULL OR m.deleted_at='') ORDER BY rank LIMIT ${limit}`
+    ).bind(sanitizeFTS(query)).all()
+    return (results || []) as Record<string, unknown>[]
   } catch {
-    return c.json([])
+    return []
   }
+}
+
+app.get('/search', async (c) => {
+  return c.json(await searchMemos(c.env, c.req.query('q') || ''))
 })
 
 // FTS5 rebuild — DDL and triggers must stay as raw SQL
@@ -773,33 +790,55 @@ app.delete('/memos/:id/files/:filename{.+}', async (c) => {
 // POST /quick-capture?t=TOKEN  { memo_id, type:"text"|"html"|"image"|"file", content?, data?, filename?, mime? }
 // type "html": rich text from Shortcuts' "Make HTML from Rich Text"; sanitized via sanitizeClipHtml
 
+// Shared by POST /quick-capture and the MCP add_to_memo tool.
+// Finds a live (not trashed) memo by its human memo_id (e.g. 20260101-ABC1234).
+async function findLiveMemo(env: Bindings, memoId: string) {
+  const db = drizzle(env.MEMO_D1)
+  const [row] = await db.select({ id: memos.id, cover_file: memos.cover_file })
+    .from(memos).where(and(eq(memos.memo_id, memoId), notDeleted)).limit(1)
+  return row
+}
+
+// Prepends a text/html clip to memo-<id>/_snippets. `id` is the memo's internal UUID.
+// Returns the clip title (first non-empty line, max 60 chars), or an error for html
+// that sanitizes to nothing.
+async function addClip(
+  env: Bindings,
+  id: string,
+  type: 'text' | 'html',
+  content: string,
+): Promise<{ title: string } | { error: 'empty_content' }> {
+  let raw: string, htmlContent: string
+  if (type === 'html') {
+    htmlContent = await sanitizeClipHtml(String(content))
+    raw = htmlToPlainText(htmlContent).trim()
+    if (!raw) return { error: 'empty_content' }
+  } else {
+    raw = String(content).trim()
+    htmlContent = raw.split('\n').map(l => l.trim() ? `<p>${l.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</p>` : '<br>').join('')
+  }
+  const firstLine = raw.split('\n').map(l => l.trim()).find(Boolean)?.slice(0, 60) || 'Capture'
+
+  const obj = await env.MEMO_R2.get(pfx(id) + '_snippets')
+  let snippets: any[] = []
+  if (obj) { try { snippets = JSON.parse(await obj.text()) } catch {} }
+  snippets.unshift({ id: crypto.randomUUID(), title: firstLine, content: htmlContent, created_at: nowISO() })
+  await env.MEMO_R2.put(pfx(id) + '_snippets', JSON.stringify(snippets), { httpMetadata: { contentType: 'application/json' } })
+  return { title: firstLine }
+}
+
 app.post('/quick-capture', async (c) => {
   const db = drizzle(c.env.MEMO_D1)
   const body = await c.req.json()
   const { memo_id, type, content, data, filename, mime } = body
 
-  const [row] = await db.select({ id: memos.id, cover_file: memos.cover_file })
-    .from(memos).where(and(eq(memos.memo_id, String(memo_id || '')), notDeleted)).limit(1)
+  const row = await findLiveMemo(c.env, String(memo_id || ''))
   if (!row) return c.json({ error: 'not_found' }, 404)
   const id = row.id
 
   if ((type === 'text' || type === 'html') && content) {
-    let raw: string, htmlContent: string
-    if (type === 'html') {
-      htmlContent = await sanitizeClipHtml(String(content))
-      raw = htmlToPlainText(htmlContent).trim()
-      if (!raw) return c.json({ error: 'empty_content' }, 400)
-    } else {
-      raw = String(content).trim()
-      htmlContent = raw.split('\n').map(l => l.trim() ? `<p>${l.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</p>` : '<br>').join('')
-    }
-    const firstLine = raw.split('\n').map(l => l.trim()).find(Boolean)?.slice(0, 60) || 'Capture'
-
-    const obj = await c.env.MEMO_R2.get(pfx(id) + '_snippets')
-    let snippets: any[] = []
-    if (obj) { try { snippets = JSON.parse(await obj.text()) } catch {} }
-    snippets.unshift({ id: crypto.randomUUID(), title: firstLine, content: htmlContent, created_at: nowISO() })
-    await c.env.MEMO_R2.put(pfx(id) + '_snippets', JSON.stringify(snippets), { httpMetadata: { contentType: 'application/json' } })
+    const result = await addClip(c.env, id, type, String(content))
+    if ('error' in result) return c.json({ error: result.error }, 400)
     return c.json({ ok: true, type: 'clip' })
   }
 
@@ -851,6 +890,104 @@ app.post('/quick-capture-file', async (c) => {
   }
 
   return c.json({ ok: true, key })
+})
+
+// ── MCP server (Streamable HTTP, stateless) ───────────────────────────────────
+// POST /mcp?t=TOKEN — protected by the auth middleware above like every other route.
+// A fresh McpServer + transport per request: no sessions, JSON responses (no SSE).
+
+const MCP_SNIPPET_MAX = 200
+const MCP_TEXT_MAX = 20000
+
+function parseTags(raw: unknown): string[] {
+  try { const t = JSON.parse(String(raw ?? '[]')); return Array.isArray(t) ? t.map(String) : [] }
+  catch { return [] }
+}
+
+function toolText(value: unknown, isError = false) {
+  return {
+    content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }],
+    ...(isError ? { isError: true } : {}),
+  }
+}
+
+function buildMcpServer(env: Bindings) {
+  const server = new McpServer(
+    { name: 'memo-app', version: '1.0.0' },
+    { jsonSchemaValidator: new CfWorkerJsonSchemaValidator() },
+  )
+
+  server.registerTool('search_memos', {
+    title: 'Search memos',
+    description:
+      "Full-text search across the user's personal memos (titles, descriptions, tags, note text, " +
+      'file names and captions, and saved clips). Use this whenever the user asks to find, look up or ' +
+      'recall something from their memos, and before add_to_memo when you do not already know the exact ' +
+      'memo_id. Matches word prefixes; trashed memos are excluded. Returns up to `limit` hits, best match ' +
+      'first, each with memo_id, title, tags, updated_at and a short text snippet around the match.',
+    inputSchema: {
+      query: z.string().trim().min(1).max(200)
+        .describe('Words to search for, e.g. "tax receipts 2025". Punctuation is ignored.'),
+      limit: z.number().int().min(1).max(25).optional()
+        .describe('Maximum number of results (1–25). Defaults to 10.'),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, async ({ query, limit }) => {
+    const rows = await searchMemos(env, query, { limit: limit ?? 10, withSnippet: true })
+    const hits = rows.map(r => ({
+      memo_id: String(r.memo_id),
+      title: String(r.title ?? ''),
+      tags: parseTags(r.tags),
+      updated_at: String(r.updated_at ?? ''),
+      snippet: String(r.snippet ?? '').replace(/\s+/g, ' ').trim().slice(0, MCP_SNIPPET_MAX),
+    }))
+    if (!hits.length) return toolText(`No memos matched "${query}".`)
+    return toolText(hits)
+  })
+
+  server.registerTool('add_to_memo', {
+    title: 'Add text to a memo',
+    description:
+      "Appends a new plain-text clip to an existing memo in the user's memo app (it appears at the top of " +
+      "the memo's Clips list). Use this when the user asks to save, add, append or capture text into a " +
+      'specific memo. It does not create memos and does not edit existing text. memo_id must be the exact ' +
+      'id returned by search_memos (format YYYYMMDD-XXXXXXX); if you are unsure which memo is meant, ' +
+      'call search_memos first and confirm with the user. The clip title is taken from the first ' +
+      'non-empty line of the text (max 60 chars).',
+    inputSchema: {
+      memo_id: z.string().trim().min(1).max(64)
+        .describe('The memo_id from search_memos, e.g. "20260101-ABC1234".'),
+      text: z.string().max(MCP_TEXT_MAX)
+        .describe(`Plain text to add (max ${MCP_TEXT_MAX} characters). Line breaks are kept.`),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  }, async ({ memo_id, text }) => {
+    if (!text.trim()) return toolText('text is empty; nothing was added.', true)
+    const row = await findLiveMemo(env, memo_id)
+    if (!row) {
+      return toolText(
+        `No memo found with memo_id "${memo_id}" (it may not exist or may be in the trash). ` +
+        'Use search_memos to find the correct memo_id.', true)
+    }
+    const result = await addClip(env, row.id, 'text', text)
+    if ('error' in result) return toolText('text is empty; nothing was added.', true)
+    // MCP-only: unlike /quick-capture, make the new text searchable immediately and bump updated_at.
+    await drizzle(env.MEMO_D1).update(memos).set({ updated_at: nowISO() }).where(eq(memos.id, row.id))
+    await syncSearchText(env, row.id)
+    return toolText({ ok: true, memo_id, title: result.title })
+  })
+
+  return server
+}
+
+app.all('/mcp', async (c) => {
+  const server = buildMcpServer(c.env)
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    sessionIdGenerator: undefined, // stateless
+    enableJsonResponse: true,
+  })
+  await server.connect(transport)
+  return transport.handleRequest(c.req.raw)
 })
 
 export default app
