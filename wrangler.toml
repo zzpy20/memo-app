@@ -16,8 +16,7 @@ binding = "MEMO_R2"
 bucket_name = "memo-files"
 
 # OAuth grants/tokens for the MCP endpoint, plus the /authorize lockout counters.
-# PLACEHOLDER id: local dev and tests simulate KV. Before deploying, create the namespace
-# (`wrangler kv namespace create OAUTH_KV`) and replace this id.
+# Remote namespace "OAUTH_KV" (local dev and tests use a simulated copy).
 [[kv_namespaces]]
 binding = "OAUTH_KV"
-id = "00000000000000000000000000000000"
+id = "5c5ead175469439b8b842a4e89e9b63d"
