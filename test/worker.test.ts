@@ -1,6 +1,7 @@
 /// <reference types="@cloudflare/vitest-pool-workers/types" />
-import { SELF } from 'cloudflare:test'
-import { describe, expect, it } from 'vitest'
+import { SELF, env, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test'
+import { beforeAll, describe, expect, it } from 'vitest'
+import worker from '../worker'
 
 const T = 'test-token'
 const auth = (path: string) => path + (path.includes('?') ? '&' : '?') + 't=' + T
@@ -203,26 +204,203 @@ describe('search refactor keeps GET /search unchanged', () => {
   })
 })
 
-describe('MCP /mcp', () => {
-  let rpcId = 0
-  async function rpc(method: string, params: unknown, path = auth('https://x/mcp')) {
-    return SELF.fetch(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method, params }),
+// ── OAuth helpers: DCR → /authorize (consent + token) → /oauth/token with PKCE ──
+const REDIRECT = 'http://localhost:6274/oauth/callback'
+const b64url = (buf: ArrayBuffer | Uint8Array) =>
+  btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+
+async function registerClient() {
+  const res = await SELF.fetch('https://x/oauth/register', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_name: 'Test client', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }),
+  })
+  expect(res.status).toBe(201)
+  return (await res.json<{ client_id: string }>()).client_id
+}
+
+async function startAuthorize(ip = '203.0.113.1') {
+  const clientId = await registerClient()
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)))
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)))
+  const q = new URLSearchParams({
+    response_type: 'code', client_id: clientId, redirect_uri: REDIRECT, state: 'st4te',
+    code_challenge: challenge, code_challenge_method: 'S256', scope: 'mcp', resource: 'https://x/mcp',
+  })
+  const url = `https://x/authorize?${q}`
+  const page = await SELF.fetch(url, { headers: { 'CF-Connecting-IP': ip } })
+  return { clientId, verifier, url, page, ip }
+}
+
+// Submit the consent form shown in `page` (handle + binding cookie) with the given token.
+async function submitConsent(url: string, page: Response, token: string, ip: string, decision = 'approve') {
+  const html = await page.text()
+  const handle = /name="handle" value="([^"]+)"/.exec(html)?.[1] ?? ''
+  const cookie = page.headers.getSetCookie().map(c => c.split(';')[0]).join('; ')
+  return SELF.fetch(url, {
+    method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookie, 'CF-Connecting-IP': ip },
+    body: new URLSearchParams({ handle, token, decision }),
+  })
+}
+
+async function getAccessToken(ip = '203.0.113.1') {
+  const { clientId, verifier, url, page } = await startAuthorize(ip)
+  const res = await submitConsent(url, page, T, ip)
+  expect(res.status).toBe(302)
+  const loc = new URL(res.headers.get('Location')!)
+  expect(loc.origin + loc.pathname).toBe(REDIRECT)
+  expect(loc.searchParams.get('state')).toBe('st4te')
+  const tok = await SELF.fetch('https://x/oauth/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code', code: loc.searchParams.get('code')!, redirect_uri: REDIRECT,
+      client_id: clientId, code_verifier: verifier, resource: 'https://x/mcp',
+    }),
+  })
+  expect(tok.status).toBe(200)
+  return (await tok.json<{ access_token: string; refresh_token?: string }>())
+}
+
+let rpcId = 0
+function mcpRequest(method: string, params: unknown, headers: Record<string, string> = {}, path = 'https://x/mcp') {
+  return new Request(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method, params }),
+  })
+}
+
+describe('OAuth for /mcp', () => {
+  it('rejects /mcp with no bearer token, with a discovery challenge', async () => {
+    const res = await SELF.fetch(mcpRequest('tools/list', {}))
+    expect(res.status).toBe(401)
+    expect(res.headers.get('WWW-Authenticate')).toContain('resource_metadata=')
+  })
+
+  it('does not accept ?t= on /mcp (OAuth-only)', async () => {
+    const res = await SELF.fetch(mcpRequest('tools/list', {}, {}, auth('https://x/mcp')))
+    expect(res.status).toBe(401)
+  })
+
+  it('rejects a made-up bearer token', async () => {
+    const res = await SELF.fetch(mcpRequest('tools/list', {}, { Authorization: 'Bearer a:b:c' }))
+    expect(res.status).toBe(401)
+  })
+
+  it('serves discovery metadata', async () => {
+    const as = await (await SELF.fetch('https://x/.well-known/oauth-authorization-server')).json<any>()
+    expect(as.authorization_endpoint).toBe('https://x/authorize')
+    expect(as.token_endpoint).toBe('https://x/oauth/token')
+    expect(as.registration_endpoint).toBe('https://x/oauth/register')
+    expect(as.code_challenge_methods_supported).toEqual(['S256'])
+  })
+
+  it('/authorize needs no ?t= and shows a non-frameable consent page with a token field', async () => {
+    const { page } = await startAuthorize('203.0.113.2')
+    expect(page.status).toBe(200)
+    expect(page.headers.get('X-Frame-Options')).toBe('DENY')
+    const html = await page.clone().text()
+    expect(html).toContain('Test client')
+    expect(html).toContain('localhost') // redirect host shown, with the local-app warning
+    expect(html).toContain('type="password"')
+  })
+
+  it('escapes client-supplied names on the consent page', async () => {
+    const res = await SELF.fetch('https://x/oauth/register', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_name: '<script>x()</script>', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }),
     })
-  }
+    const { client_id } = await res.json<any>()
+    const q = new URLSearchParams({ response_type: 'code', client_id, redirect_uri: REDIRECT, state: 's',
+      code_challenge: 'a'.repeat(43), code_challenge_method: 'S256' })
+    const html = await (await SELF.fetch(`https://x/authorize?${q}`)).text()
+    expect(html).not.toContain('<script>x()')
+    expect(html).toContain('&#60;script&#62;')
+  })
+
+  it('a wrong token gives no code and shows the page again', async () => {
+    const { url, page, ip } = await startAuthorize('203.0.113.3')
+    const res = await submitConsent(url, page, 'wrong-token', ip)
+    expect(res.status).toBe(401)
+    expect(res.headers.get('Location')).toBeNull()
+    expect(await res.text()).toContain('Wrong token. 4 attempt(s) left.')
+  })
+
+  it('locks an IP for 15 minutes after 5 wrong tokens, even for the right token', async () => {
+    const ip = '203.0.113.4'
+    for (let i = 1; i <= 5; i++) {
+      const { url, page } = await startAuthorize(ip)
+      const res = await submitConsent(url, page, 'wrong-' + i, ip)
+      expect(res.status).toBe(i < 5 ? 401 : 429)
+    }
+    const { url, page } = await startAuthorize(ip)
+    const locked = await submitConsent(url, page, T, ip)
+    expect(locked.status).toBe(429)
+    expect(locked.headers.get('Retry-After')).toBe('900')
+    expect(await env.OAUTH_KV.get('authfail:' + ip)).toBe('5')
+
+    // another IP is unaffected
+    await getAccessToken('203.0.113.5')
+  })
+
+  it('Deny redirects back to the client with access_denied', async () => {
+    const { url, page, ip } = await startAuthorize('203.0.113.6')
+    const res = await submitConsent(url, page, '', ip, 'deny')
+    expect(res.status).toBe(302)
+    expect(new URL(res.headers.get('Location')!).searchParams.get('error')).toBe('access_denied')
+  })
+
+  it('a consent handle cannot be replayed', async () => {
+    const { url, page, ip } = await startAuthorize('203.0.113.7')
+    const html = await page.text()
+    const fakePage = new Response(html, { headers: page.headers })
+    const first = await submitConsent(url, fakePage.clone(), T, ip)
+    expect(first.status).toBe(302)
+    const again = await submitConsent(url, new Response(html, { headers: page.headers }), T, ip)
+    expect(again.status).toBe(400)
+  })
+
+  it('the full flow gives a token that works on /mcp, and it stops working after MEMO_AUTH_TOKEN rotates', async () => {
+    const { access_token, refresh_token } = await getAccessToken('203.0.113.8')
+    expect(refresh_token).toBeTruthy()
+    const bearer = { Authorization: `Bearer ${access_token}` }
+    expect((await SELF.fetch(mcpRequest('tools/list', {}, bearer))).status).toBe(200)
+
+    // Calling the worker directly with the same storage: first unchanged (control), then rotated.
+    const call = async (token: string) => {
+      const ctx = createExecutionContext()
+      const res = await worker.fetch(mcpRequest('tools/list', {}, bearer), { ...env, MEMO_AUTH_TOKEN: token } as any, ctx)
+      await waitOnExecutionContext(ctx)
+      return res
+    }
+    expect((await call(T)).status).toBe(200)
+    const res = await call('rotated')
+    expect(res.status).toBe(401)
+    expect(res.headers.get('WWW-Authenticate')).toContain('invalid_token')
+    expect((await res.json<any>()).error_description).toBe('Grant revoked; sign in again.')
+  })
+})
+
+describe('?t= routes are unchanged by the OAuth wrapper', () => {
+  it('still require ?t= and still work with it', async () => {
+    expect((await SELF.fetch('https://x/memos')).status).toBe(401)
+    expect((await SELF.fetch(auth('https://x/memos'))).status).toBe(200)
+    expect((await SELF.fetch(auth('https://x/search?q=zzz'))).status).toBe(200)
+  })
+})
+
+describe('MCP /mcp tools', () => {
+  let bearer: Record<string, string>
+  beforeAll(async () => {
+    bearer = { Authorization: `Bearer ${(await getAccessToken('203.0.113.9')).access_token}` }
+  })
+  const rpc = (method: string, params: unknown) => SELF.fetch(mcpRequest(method, params, bearer))
   async function callTool(name: string, args: unknown) {
     const res = await rpc('tools/call', { name, arguments: args })
     expect(res.status).toBe(200)
     const { result } = await res.json<any>()
     return result as { content: { type: string; text: string }[]; isError?: boolean }
   }
-
-  it('is behind the auth token', async () => {
-    const res = await rpc('tools/list', {}, 'https://x/mcp')
-    expect(res.status).toBe(401)
-  })
 
   it('initializes and lists exactly the two tools', async () => {
     const init = await rpc('initialize', {

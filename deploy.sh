@@ -8,6 +8,7 @@ root=$(pwd)
   --format=esm \
   --platform=browser \
   --target=esnext \
+  '--external:cloudflare:*' \
   --outfile=_worker_bundle.js
 tmp=$(mktemp -d)
 cp _worker_bundle.js "$tmp/worker.js"

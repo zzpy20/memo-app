@@ -8,6 +8,8 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/cfworker'
 import { z } from 'zod'
+import { OAuthProvider, AuthorizationError, CimdFetchError } from '@cloudflare/workers-oauth-provider'
+import type { AuthRequest, OAuthHelpers } from '@cloudflare/workers-oauth-provider'
 import { memos, settings } from './src/db/schema'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -15,6 +17,8 @@ import { memos, settings } from './src/db/schema'
 type Bindings = {
   MEMO_D1: D1Database
   MEMO_R2: R2Bucket
+  OAUTH_KV: KVNamespace
+  OAUTH_PROVIDER: OAuthHelpers // injected by OAuthProvider before the Hono app runs
   MEMO_AUTH_TOKEN: string
   RESEND_API_KEY: string
   RESEND_FROM: string
@@ -257,6 +261,9 @@ app.use('*', cors({
 
 app.use('*', async (c, next) => {
   if (c.req.path.startsWith('/share/') || c.req.path === '/share') { await next(); return }
+  // OAuth sign-in page: it checks MEMO_AUTH_TOKEN itself (typed into its form, with an IP lockout),
+  // because the OAuth client's browser redirect cannot carry ?t=.
+  if (c.req.path === '/authorize') { await next(); return }
   const token = c.req.query('t') || ''
   const tokenOk = !!c.env.MEMO_AUTH_TOKEN && token === c.env.MEMO_AUTH_TOKEN
   if (c.req.query('check') === '1') {
@@ -980,14 +987,203 @@ function buildMcpServer(env: Bindings) {
   return server
 }
 
-app.all('/mcp', async (c) => {
-  const server = buildMcpServer(c.env)
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined, // stateless
-    enableJsonResponse: true,
-  })
-  await server.connect(transport)
-  return transport.handleRequest(c.req.raw)
+// ── OAuth (MCP clients only) ──────────────────────────────────────────────────
+// /mcp is OAuth-only: OAuthProvider checks the bearer token before mcpApiHandler runs, and answers
+// 401 itself when there is none, so ?t= is not accepted there. Everything else (web app,
+// Shortcuts) still goes to the Hono app above and its ?t= middleware.
+// Sign-in: GET/POST /authorize asks for MEMO_AUTH_TOKEN. 5 wrong attempts from one IP lock that
+// IP for 15 minutes (OAUTH_KV). Each grant stores a hash of MEMO_AUTH_TOKEN; rotating the secret
+// makes every existing OAuth token stop working.
+
+const MCP_SCOPE = 'mcp'
+const OAUTH_SCOPES = [MCP_SCOPE, 'offline_access']
+const AUTH_MAX_FAILS = 5
+const AUTH_LOCK_SECONDS = 15 * 60
+
+type GrantProps = { userId: string; tokenHash: string }
+
+async function sha256Hex(s: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))
+  return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('')
+}
+
+// Constant-time comparison: hash both sides to equal length, then timingSafeEqual.
+async function tokenMatches(input: string, expected: string): Promise<boolean> {
+  if (!expected) return false
+  const enc = new TextEncoder()
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(input)),
+    crypto.subtle.digest('SHA-256', enc.encode(expected)),
+  ])
+  // timingSafeEqual is a Workers extension; the DOM lib's SubtleCrypto type doesn't declare it.
+  return (crypto.subtle as SubtleCrypto & { timingSafeEqual(a: ArrayBuffer, b: ArrayBuffer): boolean }).timingSafeEqual(a, b)
+}
+
+const escapeHtml = (v: string) => String(v).replace(/[&<>"']/g, ch => `&#${ch.charCodeAt(0)};`)
+
+function authPage(title: string, body: string, status = 200, headers = new Headers()) {
+  headers.set('Content-Type', 'text/html; charset=utf-8')
+  headers.set('Cache-Control', 'no-store')
+  headers.set('Referrer-Policy', 'no-referrer')
+  headers.set('X-Content-Type-Options', 'nosniff')
+  // No form-action here: Chrome applies it to the redirect after POST, which goes to the client.
+  headers.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>
+<style>body{font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:440px;margin:48px auto;padding:0 20px;color:#1f2937}
+h1{font-size:20px}.box{border:1px solid #e5e7eb;border-radius:10px;padding:16px;margin:16px 0}
+.warn{background:#fef3c7;border-color:#f59e0b}.err{background:#fee2e2;border-color:#ef4444}
+input[type=password]{width:100%;box-sizing:border-box;padding:8px;font-size:16px;border:1px solid #d1d5db;border-radius:6px}
+button{font-size:16px;padding:8px 16px;border-radius:6px;border:1px solid #d1d5db;background:#fff;cursor:pointer}
+button.primary{background:#4f46e5;border-color:#4f46e5;color:#fff}</style></head><body>${body}</body></html>`
+  return new Response(html, { status, headers })
+}
+
+async function renderConsent(oauth: OAuthHelpers, authReq: AuthRequest, error = '', status = 200) {
+  const d = await oauth.describeConsent(authReq) // first: a failed lookup leaves nothing in KV
+  const consent = await oauth.beginConsent(authReq) // headers bind the handle to this browser + forbid framing
+  const name = escapeHtml(d.clientName)
+  const origin = d.clientDomain
+    ? `Published by <strong>${escapeHtml(d.clientDomain)}</strong>.`
+    : 'This app registered itself; its name is not verified.'
+  const body = `<h1>Allow ${name} to access your memos?</h1>
+<div class="box"><p>${origin}</p>
+<p>Access will be sent to <strong>${escapeHtml(d.redirectHost)}</strong>.</p>
+<p>It will be able to <strong>search your memos</strong> and <strong>add text to them</strong>.</p></div>
+${d.redirectIsLoopback ? '<div class="box warn"><strong>This sends access to an app on your computer.</strong> Continue only if you just started signing in from it.</div>' : ''}
+${error ? `<div class="box err">${escapeHtml(error)}</div>` : ''}
+<form method="post">
+<input type="hidden" name="handle" value="${escapeHtml(consent.handle)}">
+<p><label for="token">Memo app access token</label><br>
+<input type="password" id="token" name="token" autocomplete="current-password"></p>
+<p><button class="primary" name="decision" value="approve">Allow</button>
+<button name="decision" value="deny">Deny</button></p></form>`
+  return authPage(`Authorize ${d.clientName}`, body, status, consent.headers)
+}
+
+function authorizeError(err: unknown): Response {
+  if (err instanceof AuthorizationError && err.redirectTo) return Response.redirect(err.redirectTo, 302)
+  if (err instanceof AuthorizationError || err instanceof CimdFetchError) {
+    const msg = err instanceof AuthorizationError
+      ? err.description
+      : 'This app could not be verified.'
+    return authPage('Authorization failed', `<h1>Authorization failed</h1><div class="box err">${escapeHtml(msg)}</div>
+<p>Go back to the app and start signing in again.</p>`, 400)
+  }
+  throw err // a bug or an outage: let it surface as a 500
+}
+
+const failKey = (ip: string) => `authfail:${ip}`
+
+app.get('/authorize', async (c) => {
+  try {
+    const oauth = c.env.OAUTH_PROVIDER
+    return await renderConsent(oauth, await oauth.parseAuthRequest(c.req.raw))
+  } catch (err) { return authorizeError(err) }
 })
 
-export default app
+// The form posts back to the same URL, so the OAuth query string is still on it.
+app.post('/authorize', async (c) => {
+  try {
+    const oauth = c.env.OAUTH_PROVIDER
+    const form = await c.req.formData()
+    const handle = String(form.get('handle') || '')
+
+    if (form.get('decision') !== 'approve') {
+      const denied = await oauth.denyConsent(c.req.raw, handle) // headers include Location
+      return new Response(null, { status: 302, headers: denied.headers })
+    }
+
+    const ip = c.req.header('CF-Connecting-IP') || 'local'
+    const fails = Number(await c.env.OAUTH_KV.get(failKey(ip))) || 0
+    if (fails >= AUTH_MAX_FAILS) {
+      return authPage('Too many attempts', `<h1>Too many attempts</h1>
+<div class="box err">Sign-in is locked for this network for 15 minutes after ${AUTH_MAX_FAILS} wrong tokens.</div>`, 429,
+        new Headers({ 'Retry-After': String(AUTH_LOCK_SECONDS) }))
+    }
+
+    const token = String(form.get('token') || '')
+    if (!(await tokenMatches(token, c.env.MEMO_AUTH_TOKEN))) {
+      // KV is not atomic and is eventually consistent: the count is approximate, which is fine
+      // for stopping guessing. Each failure restarts the 15-minute window.
+      const now = fails + 1
+      await c.env.OAUTH_KV.put(failKey(ip), String(now), { expirationTtl: AUTH_LOCK_SECONDS })
+      if (now >= AUTH_MAX_FAILS) {
+        return authPage('Too many attempts', `<h1>Too many attempts</h1>
+<div class="box err">Sign-in is locked for this network for 15 minutes.</div>`, 429,
+          new Headers({ 'Retry-After': String(AUTH_LOCK_SECONDS) }))
+      }
+      // Re-render with a fresh handle; the unused one expires on its own.
+      const authReq = await oauth.parseAuthRequest(new Request(c.req.url, { method: 'GET', headers: c.req.raw.headers }))
+      return await renderConsent(oauth, authReq, `Wrong token. ${AUTH_MAX_FAILS - now} attempt(s) left.`, 401)
+    }
+
+    if (fails) await c.env.OAUTH_KV.delete(failKey(ip))
+    const approved = await oauth.approveConsent(c.req.raw, handle, { scope: [MCP_SCOPE] })
+    const props: GrantProps = { userId: 'owner', tokenHash: await sha256Hex(c.env.MEMO_AUTH_TOKEN) }
+    const { redirectTo } = await oauth.completeAuthorization({
+      request: approved.request, // from storage, not from the form
+      userId: 'owner',
+      metadata: {},
+      scope: approved.request.scope,
+      props,
+    })
+    approved.headers.set('Location', redirectTo)
+    return new Response(null, { status: 302, headers: approved.headers })
+  } catch (err) { return authorizeError(err) }
+})
+
+// Runs only after OAuthProvider has validated the bearer token; ctx.props is the GrantProps above.
+const mcpApiHandler = {
+  async fetch(request: Request, env: Bindings, ctx: ExecutionContext): Promise<Response> {
+    const props = (ctx as ExecutionContext & { props?: GrantProps }).props
+    if (!props?.tokenHash || props.tokenHash !== await sha256Hex(env.MEMO_AUTH_TOKEN || '')) {
+      // MEMO_AUTH_TOKEN was rotated since this grant was made: make the client sign in again.
+      return new Response(JSON.stringify({ error: 'invalid_token', error_description: 'Grant revoked; sign in again.' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json', 'WWW-Authenticate': 'Bearer error="invalid_token"' },
+      })
+    }
+    const server = buildMcpServer(env)
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined, // stateless
+      enableJsonResponse: true,
+    })
+    await server.connect(transport)
+    return transport.handleRequest(request)
+  },
+}
+
+// resourceMetadata.resource must be an absolute URL that matches the origin the client used
+// (http://localhost:8787 in dev, the workers.dev / custom domain in production), so one provider
+// is built per origin. Cloudflare only routes this Worker's own hostnames to it.
+const providers = new Map<string, OAuthProvider<Bindings>>()
+function providerFor(origin: string): OAuthProvider<Bindings> {
+  let p = providers.get(origin)
+  if (!p) {
+    p = new OAuthProvider<Bindings>({
+      apiRoute: '/mcp',
+      apiHandler: mcpApiHandler,
+      defaultHandler: app as unknown as ExportedHandler<Bindings>,
+      authorizeEndpoint: '/authorize',
+      tokenEndpoint: '/oauth/token',
+      clientRegistrationEndpoint: '/oauth/register', // DCR
+      clientIdMetadataDocumentEnabled: true,           // CIMD (needs global_fetch_strictly_public)
+      scopesSupported: OAUTH_SCOPES,
+      requiredScopes: [MCP_SCOPE],
+      resourceMetadata: { resource: `${origin}/mcp`, resource_name: 'Memo app' },
+      accessTokenTTL: 60 * 60,            // 1 hour
+      refreshTokenTTL: 30 * 24 * 60 * 60, // 30 days
+    })
+    providers.set(origin, p)
+  }
+  return p
+}
+
+export default {
+  fetch(request: Request, env: Bindings, ctx: ExecutionContext) {
+    // Shallow-copy env: the provider caches its helpers on env.OAUTH_PROVIDER only if unset,
+    // and they are tied to one origin's provider.
+    return providerFor(new URL(request.url).origin).fetch(request, { ...env }, ctx)
+  },
+}

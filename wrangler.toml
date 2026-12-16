@@ -1,6 +1,8 @@
 name = "memo-worker"
 main = "worker.js"
 compatibility_date = "2025-01-01"
+# Needed for OAuth CIMD client lookups (SSRF protection for outbound metadata fetches)
+compatibility_flags = ["global_fetch_strictly_public"]
 account_id = "142bbf41fc952adb0ceb663375ef50d8"
 
 [[d1_databases]]
@@ -12,3 +14,10 @@ migrations_dir = "drizzle"
 [[r2_buckets]]
 binding = "MEMO_R2"
 bucket_name = "memo-files"
+
+# OAuth grants/tokens for the MCP endpoint, plus the /authorize lockout counters.
+# PLACEHOLDER id: local dev and tests simulate KV. Before deploying, create the namespace
+# (`wrangler kv namespace create OAUTH_KV`) and replace this id.
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "00000000000000000000000000000000"
