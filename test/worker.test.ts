@@ -204,6 +204,57 @@ describe('search refactor keeps GET /search unchanged', () => {
   })
 })
 
+describe('clip routes keep search up to date (updated_at unchanged)', () => {
+  async function newMemo() {
+    const created = await SELF.fetch(auth('https://x/memos'), { method: 'POST' })
+    const { id, memo_id } = await created.json<{ id: string; memo_id: string }>()
+    const memo = await (await SELF.fetch(auth(`https://x/memos/${id}`))).json<any>()
+    return { id, memo_id, updated_at: memo.updated_at }
+  }
+  const search = async (q: string) => (await (await SELF.fetch(auth(`https://x/search?q=${q}`))).json<any[]>()).map(r => r.id)
+  const updatedAt = async (id: string) => (await (await SELF.fetch(auth(`https://x/memos/${id}`))).json<any>()).updated_at
+
+  it('POST /quick-capture makes a text clip searchable right away', async () => {
+    const m = await newMemo()
+    const res = await SELF.fetch(auth('https://x/quick-capture'), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ memo_id: m.memo_id, type: 'text', content: 'Axolotl tank temperature' }),
+    })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ ok: true, type: 'clip' })
+    expect(await search('axolotl')).toEqual([m.id])
+    expect(await updatedAt(m.id)).toBe(m.updated_at)
+  })
+
+  it('POST /quick-capture makes an html clip searchable right away', async () => {
+    const m = await newMemo()
+    await SELF.fetch(auth('https://x/quick-capture'), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ memo_id: m.memo_id, type: 'html', content: '<p><b>Narwhal</b> sightings</p>' }),
+    })
+    expect(await search('narwhal')).toEqual([m.id])
+    expect(await updatedAt(m.id)).toBe(m.updated_at)
+  })
+
+  it('PUT /memos/:id/snippets reindexes edits and deletions', async () => {
+    const m = await newMemo()
+    const put = (clips: unknown) => SELF.fetch(auth(`https://x/memos/${m.id}/snippets`), {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(clips),
+    })
+    const res = await put([{ id: 'c1', title: 'Pangolin', content: '<p>Pangolin facts</p>', created_at: '2026-01-01T00:00:00Z' }])
+    expect(await res.json()).toEqual({ ok: true })
+    expect(await search('pangolin')).toEqual([m.id])
+
+    await put([{ id: 'c1', title: 'Quokka', content: '<p>Quokka facts</p>', created_at: '2026-01-01T00:00:00Z' }])
+    expect(await search('quokka')).toEqual([m.id])
+    expect(await search('pangolin')).toEqual([])
+
+    await put([])
+    expect(await search('quokka')).toEqual([])
+    expect(await updatedAt(m.id)).toBe(m.updated_at)
+  })
+})
+
 // ── OAuth helpers: DCR → /authorize (consent + token) → /oauth/token with PKCE ──
 const REDIRECT = 'http://localhost:6274/oauth/callback'
 const b64url = (buf: ArrayBuffer | Uint8Array) =>

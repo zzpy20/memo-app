@@ -685,6 +685,7 @@ app.get('/memos/:id/snippets', async (c) => {
 app.put('/memos/:id/snippets', async (c) => {
   const id = c.req.param('id')
   await c.env.MEMO_R2.put(pfx(id) + '_snippets', JSON.stringify(await c.req.json()), { httpMetadata: { contentType: 'application/json' } })
+  await syncSearchText(c.env, id)  // keep search in step with edited/deleted clips; updated_at unchanged
   return c.json({ ok: true })
 })
 
@@ -846,6 +847,7 @@ app.post('/quick-capture', async (c) => {
   if ((type === 'text' || type === 'html') && content) {
     const result = await addClip(c.env, id, type, String(content))
     if ('error' in result) return c.json({ error: result.error }, 400)
+    await syncSearchText(c.env, id)  // make the clip searchable now; updated_at unchanged
     return c.json({ ok: true, type: 'clip' })
   }
 
