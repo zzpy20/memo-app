@@ -388,7 +388,7 @@ app.post('/memos/:id/email', async (c) => {
   const emailBody = `<!DOCTYPE html><html><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#1c1917;max-width:700px;margin:0 auto;padding:24px 20px">
 <p style="margin:0 0 16px"><a href="${memoUrl}" style="color:#6366f1;word-break:break-all">${memoUrl}</a></p>
 <hr style="border:none;border-top:1px solid #e7e5e4;margin:0 0 20px">
-<div style="font-size:.95rem;line-height:1.75">${noteHtml}</div>
+<div style="font-size:.95rem;line-height:1.75;overflow-x:auto">${noteHtml}</div>
 </body></html>`
 
   const bytes = new TextEncoder().encode(exportHtml)
