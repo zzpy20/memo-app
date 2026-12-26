@@ -14,3 +14,13 @@ blob-report/
 
 # iOS Shortcuts workspace (contains upload token)
 shortcuts/
+
+# Build output and local tooling
+.svelte-kit/
+.claude/
+.DS_Store
+
+# Local-only notes and downloads
+/apple/
+/Search_function.md
+/memo-*/
